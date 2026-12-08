@@ -214,6 +214,10 @@ jobs:
           HTTPS_PROXY: http://127.0.0.1:7890
           ALL_PROXY: http://127.0.0.1:7890
         run: |
+          # 直连分支（HOME_SUB_URL 未配）没有 mihomo，7890 上什么都没有；上面 env 里
+          # 那三个变量必须在这里按 IS_PROXY 撤掉，否则改前「直连模式 env 干净」会退化成
+          # 「env 里挂着一组指向死端口的代理」，requests 走 trust_env 的路径会打空。
+          [ "${IS_PROXY:-false}" = "true" ] || unset HTTP_PROXY HTTPS_PROXY ALL_PROXY
           # marker：下面那个失败告警靠它区分「脚本跑过（告警由 app.py 发）」和
           # 「压根没进 app.py（出口/依赖/校验挂了，app.py 不会发任何东西）」。
           touch /tmp/fd_renew_started
