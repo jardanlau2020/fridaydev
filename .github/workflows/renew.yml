@@ -138,11 +138,16 @@ jobs:
           # 只让业务请求走代理；GitHub / Telegram 走直连，避免 GITHUB_TOKEN 等
           # Bearer 走第三方住宅出口（同 openworld 的 NO_PROXY 白名单）。
           NO_PROXY_LIST="localhost,127.0.0.1,::1,github.com,githubusercontent.com,api.telegram.org"
+
+          # 2026-12-08 修：HTTP_PROXY / HTTPS_PROXY / ALL_PROXY 不再写进 $GITHUB_ENV。
+          # 写进 GITHUB_ENV 等于给后续所有步骤套上住宅代理，pip / apt-get / patchright
+          # 下 chrome 全被拖进去：run 48053679994 里 ruff 的 wheel 读到 439 KB / 809 KB
+          # 就被断流（IncompleteRead），pip exit 1 → 静态检查失败 → 后面 4 步全 skipped。
+          # 这些流量没有一条需要住宅出口。三个变量现在只出现在「🚀 运行续期脚本」的
+          # env 里，业务意图不变（app.py 自己用 IS_PROXY + PROXY_SERVER，不读它们）。
+          # IS_PROXY 必须留在全局：第 8 步「核对 mihomo 版本」要读它。
           echo "IS_PROXY=true"                      >> "$GITHUB_ENV"
           echo "PROXY_SERVER=http://127.0.0.1:7890" >> "$GITHUB_ENV"
-          echo "HTTP_PROXY=http://127.0.0.1:7890"   >> "$GITHUB_ENV"
-          echo "HTTPS_PROXY=http://127.0.0.1:7890"  >> "$GITHUB_ENV"
-          echo "ALL_PROXY=http://127.0.0.1:7890"    >> "$GITHUB_ENV"
           echo "NO_PROXY=$NO_PROXY_LIST"            >> "$GITHUB_ENV"
           echo "no_proxy=$NO_PROXY_LIST"            >> "$GITHUB_ENV"
 
@@ -163,14 +168,14 @@ jobs:
 
       - name: 🔍 静态检查（未定义变量，如 NameError 类 bug）
         run: |
-          pip install ruff
+          pip install --retries 5 --timeout 60 ruff
           ruff check --select F821,F822,F823 app.py
 
       - name: 🛠️ 安装系统依赖和 Python 依赖
         run: |
           sudo apt-get update
           sudo apt-get install -y xvfb jq wget
-          pip install patchright requests 'requests[socks]'
+          pip install --retries 5 --timeout 60 patchright requests 'requests[socks]'
           python -m patchright install --with-deps chrome
 
       - name: 🔎 核对 mihomo 版本
@@ -203,6 +208,11 @@ jobs:
           GH_TOKEN: ${{ secrets.GH_TOKEN }}
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+          # 只有这一步需要住宅出口（app.py 走 IS_PROXY + PROXY_SERVER，另加这组
+          # 环境变量是给 xvfb-run 下任何隐式发起的 HTTP 请求用的，与改动前等价）。
+          HTTP_PROXY: http://127.0.0.1:7890
+          HTTPS_PROXY: http://127.0.0.1:7890
+          ALL_PROXY: http://127.0.0.1:7890
         run: |
           # marker：下面那个失败告警靠它区分「脚本跑过（告警由 app.py 发）」和
           # 「压根没进 app.py（出口/依赖/校验挂了，app.py 不会发任何东西）」。
