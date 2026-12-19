@@ -771,95 +771,216 @@ def find_not_yet_text(page_text: str) -> str:
     return f"{m.group(1)} 天" if m else ""
 
 
+# fdui 弹窗选键规则（模块级常量，_pick_modal_button 与 close_success_notice 共用）
+_MODAL_TEXT_EXCLUDE = re.compile(r"annuler|cancel|fermer|close", re.IGNORECASE)
+_MODAL_TEXT_PREFER = re.compile(r"renouvel|confirmer|valider|continuer|\boui\b|accepter|gratuit", re.IGNORECASE)
+_MODAL_ACT_OK = ("ok", "confirm", "submit")
+_SUCCESS_TEXT_RE = re.compile(
+    r"renouvellement\s+effectu|offre\s+gratuite\s+est\s+renouvel|offre\s+renouvel[ée]e"
+    r"|avec\s+succ[èe]s|succ[èe]s|success|已续期|已續期|续期成功|續期成功",
+    re.IGNORECASE,
+)
+
+
+def _pick_modal_button(cands):
+    """从 fdui 弹窗按钮里挑「确认/继续」那颗（纯函数，本地单测覆盖）。
+
+    cands: [{'text', 'act', 'cls', 'visible'}]；返回命中的 cand 或 None。
+    规则：
+      1) 只看可见的；排除文字含 annuler/cancel/fermer/close 的；
+      2) 优先文字命中 renouvel|confirmer|valider|continuer|oui|accepter|gratuit 的
+         （多颗命中时 data-act=ok/confirm/submit 优先，其余保持 DOM 顺序）。
+         对照站点 services 页前端源码：
+           - 成功弹窗「Renouvellement effectué / Offre renouvelée.」单颗「Continuer」→ 文字命中；
+           - upsell 确认「Passer à l'offre X」(ok) / 「Rester en gratuit」(cancel) → 只有后者命中 gratuit；
+           - discord 确认「Rejoindre le Discord」(ok, okHref) / 「Continuer」(cancel) → 只有后者命中 continuer；
+           - 错误弹窗「Renouvellement impossible」单颗「OK」→ 文字不命中，落到规则 3。
+      3) 没有文字命中才看 data-act 为 ok/confirm/submit 的。
+    """
+    eligible = [
+        c for c in (cands or [])
+        if c.get("visible") and not _MODAL_TEXT_EXCLUDE.search(c.get("text") or "")
+    ]
+    hits = [c for c in eligible if _MODAL_TEXT_PREFER.search(c.get("text") or "")]
+    if hits:
+        hits.sort(key=lambda c: 0 if (c.get("act") or "").lower() in _MODAL_ACT_OK else 1)
+        return hits[0]
+    for c in eligible:
+        if (c.get("act") or "").lower() in _MODAL_ACT_OK:
+            return c
+    return None
+
+
 def click_modal_confirm(page, tag="") -> bool:
-    """fdui 确认弹窗：验证在前、弹窗在后；成功 POST 由前端自动发出，ghost 点击只是收尾。"""
+    """fdui 弹窗收尾：等弹窗 → 全量记日志 + 截图 → 按 _pick_modal_button 点确认/继续键。
+
+    2026-12-19 修（run 50452669404 实测）：06:11:37「验证层已消失」（solve_free_captcha 第 564 行）
+    只是拿到 Turnstile 票据；前端随后才把 captcha_token 再 POST 一次 /php/renew_free_service.php，
+    弹窗在 15s 之后才出现 → 旧代码 wait_for 15000ms 超时、走旧选择器、判「未探测到确认弹窗」；
+    随后 close_success_notice 把迟到的弹窗（极可能是 variant=error 的「Renouvellement impossible」，
+    单颗 OK）当成功弹窗盲点 [data-act="ok"] 关掉，真正报错原文丢失，只剩 25 分钟「日期未变」。
+    现在：等任何 .fdui-overlay.fdui-open 可见，最多 60s；一见到就
+      - 用 log() 写 overlay 全文 / data-variant / 每颗按钮 (文字, data-act, class, visible)；
+      - 截图 modal_confirm.png（workflow 随 result.png 一起上传）；
+      - 用 _pick_modal_button 选键并点击，log 点了哪颗。
+    60s 内没弹窗：log + 截图 modal_timeout.png，再走旧选择器兜底。
+    """
     if not solve_free_captcha(page, tag):
         try:
             page.screenshot(path="captcha_fail.png")
         except Exception:
             pass
         return False
+
+    overlay = page.locator(".fdui-overlay.fdui-open").last
     try:
-        page.locator(".fdui-overlay.fdui-open .fdui-modal").wait_for(state="visible", timeout=15000)
+        overlay.wait_for(state="visible", timeout=60000)
+        has_overlay = True
     except Exception:
-        log("⚠️ 未探测到 fdui 确认弹窗，走旧选择器兜底")
-    try:
-        buttons = page.locator(".fdui-overlay.fdui-open .fdui-actions button")
+        has_overlay = False
+
+    if has_overlay:
+        variant = ""
+        try:
+            variant = overlay.locator(".fdui-modal").first.get_attribute("data-variant") or ""
+        except Exception:
+            pass
+        try:
+            flat = re.sub(r"\s+", " ", overlay.inner_text(timeout=2000) or "").strip()
+        except Exception:
+            flat = ""
+        log(f"{tag} 📝 fdui 弹窗已出现 (variant={variant or '?'}) 全文: '{flat[:600]}'")
+        try:
+            page.screenshot(path="modal_confirm.png")
+        except Exception:
+            pass
         cands = []
-        for i in range(buttons.count()):
-            b = buttons.nth(i)
+        locs = []
+        try:
+            btns = overlay.locator("button, a, [data-act]")
+            n = btns.count()
+        except Exception:
+            btns, n = None, 0
+        for i in range(n):
+            b = btns.nth(i)
             try:
-                if b.is_visible(timeout=500):
-                    cands.append((b, _element_text(b)))
+                vis = b.is_visible(timeout=300)
             except Exception:
-                continue
-        vlog(f"📝 确认区按钮: {[t for _, t in cands] or '（空）'}")
-        order = []
-        for b, t in cands:
-            tl = t.lower()
-            if "annuler" in tl or "cancel" in tl:
-                continue
-            if re.search(r"garder|conserver|gratuit|offre|confirmer|valider|renew|^ok$", tl):
-                order.insert(0, (b, t))
-            else:
-                order.append((b, t))
-        if not order and cands:
-            order = [cands[-1]]
-        for b, t in order:
+                vis = False
+            try:
+                act = b.get_attribute("data-act") or ""
+            except Exception:
+                act = ""
+            try:
+                cls = b.get_attribute("class") or ""
+            except Exception:
+                cls = ""
+            c = {"text": _element_text(b), "act": act, "cls": cls, "visible": vis}
+            cands.append(c)
+            locs.append(b)
+            log(f"{tag} 📝 弹窗按钮[{i}]: text='{c['text'][:80]}' data-act='{c['act']}' class='{c['cls']}' visible={vis}")
+        pick = _pick_modal_button(cands)
+        if pick is not None:
+            b = locs[cands.index(pick)]
             try:
                 b.click(timeout=5000)
-                log(f"✅ 已点击确认按钮: '{t[:60]}'")
+                log(f"{tag} ✅ 已点击弹窗按钮: '{pick['text'][:80]}' (data-act='{pick['act']}', class='{pick['cls']}')")
                 return True
-            except Exception:
-                continue
-    except Exception as e:
-        log(f"⚠️ 枚举确认按钮异常: {e}")
+            except Exception as e:
+                log(f"{tag} ⚠️ 点击弹窗按钮失败: '{pick['text'][:60]}' ({e})")
+        else:
+            log(f"{tag} ⚠️ fdui 弹窗里没有可点的确认/继续按钮（可能只有取消类），走旧选择器兜底")
+    else:
+        log(f"{tag} ⚠️ 60s 内未探测到 fdui 弹窗，走旧选择器兜底")
+        try:
+            page.screenshot(path="modal_timeout.png")
+        except Exception:
+            pass
+
     for sel in (".modal.show button.btn-primary", ".modal.show button",
                 ".swal2-confirm", 'button:has-text("Confirmer")',
                 'button:has-text("Valider")', 'button:has-text("Confirm")'):
         try:
             btn = page.locator(sel).first
             if btn.count() and btn.is_visible(timeout=1000):
+                bt = _element_text(btn)
                 btn.click(timeout=3000)
-                log(f"✅ 已点击确认弹窗 ({sel})")
+                log(f"{tag} ✅ 已点击确认弹窗 ({sel}, 按钮: '{bt[:40]}')")
                 return True
         except Exception:
             pass
-    log("⚠️ 未找到确认弹窗按钮（可能无需确认，直接检查结果）")
+    log(f"{tag} ⚠️ 未找到确认弹窗按钮（可能无需确认，直接检查结果）")
     return False
 
 
 def close_success_notice(page, tag=""):
-    """关闭成功 toast/弹窗；绝不碰 .fd-captcha-cancel（取消订单）。"""
+    """关闭成功 toast/弹窗；绝不碰 .fd-captcha-cancel（取消订单）。
+
+    2026-12-19 修：旧版只要弹窗文字含 renouvel 就盲点 [data-act="ok"] 并记成「已关闭成功弹窗」，
+    实际把「Renouvellement impossible」（variant=error，单颗 OK）也这样关掉，报错原文丢失。
+    现在：
+      - toast / 弹窗都先把文字与按钮文字写进 log()；
+      - 弹窗带可见 [data-act="cancel"] → 确认类（「Passer à l'offre X / Rester en gratuit」、
+        「Rejoindre le Discord / Continuer」）→ 不在这里点，交回 click_modal_confirm 选键；
+      - 文字明确是成功文案且没有取消键（「Renouvellement effectué」/「Offre renouvelée.」等，
+        单颗 Continuer/OK）→ 才点 [data-act="ok"]，log 按钮文字；
+      - 不是成功文案（错误弹窗 / Connexion interrompue）→ 不点，留在屏幕上供 result.png 取证。
+    """
     try:
         btn = page.locator(".fdui-toast-close").first
         if btn.count() and btn.is_visible(timeout=3000):
             txt = ""
             try:
-                txt = page.locator(".fdui-toast").first.inner_text(timeout=1000).strip().replace("\n", " ")[:120]
+                txt = page.locator(".fdui-toast").first.inner_text(timeout=1000).strip().replace("\n", " ")[:160]
             except Exception:
                 pass
+            bt = _element_text(btn) or (btn.get_attribute("aria-label") or "")
             btn.click(timeout=3000)
-            log(f"{tag} 🔕 已关闭成功通知: '{txt}'")
+            log(f"{tag} 🔕 已关闭 toast: '{txt}'（按钮: '{bt[:30]}'）")
             return True
     except Exception:
         pass
+
+    overlay = page.locator(".fdui-overlay.fdui-open").last
     try:
-        body = page.locator(".fdui-overlay.fdui-open .fdui-modal").inner_text(timeout=1000) or ""
+        has_overlay = overlay.count() > 0 and overlay.is_visible(timeout=1500)
     except Exception:
-        body = ""
-    if body and re.search(r"renouvel|success|succès|5 jours", body, re.IGNORECASE):
-        vlog(f"{tag} 🎉 成功弹窗: '{body.strip().replace(chr(10), ' ')[:120]}'")
-        for sel in ('.fdui-overlay.fdui-open [data-act="ok"]',
-                    '.fdui-overlay.fdui-open .fdui-actions button:last-child'):
+        has_overlay = False
+    if not has_overlay:
+        return False
+    try:
+        flat = re.sub(r"\s+", " ", overlay.inner_text(timeout=1500) or "").strip()
+    except Exception:
+        flat = ""
+    log(f"{tag} 📝 收尾时发现 fdui 弹窗: '{flat[:600]}'")
+    n_cancel = 0
+    try:
+        cbs = overlay.locator('[data-act="cancel"]')
+        for i in range(cbs.count()):
             try:
-                btn = page.locator(sel).first
-                if btn.count() and btn.is_visible(timeout=3000):
-                    btn.click(timeout=3000)
-                    log(f"{tag} 🔕 已关闭成功弹窗 ({sel})")
-                    return True
+                if cbs.nth(i).is_visible(timeout=200):
+                    n_cancel += 1
             except Exception:
-                continue
+                pass
+    except Exception:
+        pass
+    if n_cancel > 0:
+        log(f"{tag} ℹ️ 弹窗带取消键（确认类），交回 click_modal_confirm 处理")
+        return click_modal_confirm(page, tag)
+    if not _SUCCESS_TEXT_RE.search(flat):
+        log(f"{tag} ⚠️ 弹窗文字不是成功文案，不点击（保留在屏幕上供 result.png 取证）")
+        return False
+    for sel in ('.fdui-overlay.fdui-open [data-act="ok"]',
+                '.fdui-overlay.fdui-open .fdui-actions button:last-child'):
+        try:
+            btn = page.locator(sel).first
+            if btn.count() and btn.is_visible(timeout=2000):
+                bt = _element_text(btn)
+                btn.click(timeout=3000)
+                log(f"{tag} 🔕 已关闭成功弹窗（按钮: '{bt[:40]}'，selector: {sel}）")
+                return True
+        except Exception:
+            continue
     return False
 
 
